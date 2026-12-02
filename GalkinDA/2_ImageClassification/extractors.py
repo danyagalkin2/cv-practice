@@ -1,7 +1,6 @@
 """Извлекает локальные дескрипторы из RGB-изображения."""
 from abc import ABC, abstractmethod
 from pathlib import Path
-import hashlib
 import logging
 import cv2
 import numpy as np
@@ -16,16 +15,18 @@ class FeatureExtractor(ABC):
         pass
 
     @staticmethod
-    def create(name, n_features=300, device='cpu', weights_dir='weights', expected_sha256=None):
+    def create(name, n_features=300, device='cpu', weights_dir='weights', *, layer=None, input_size=None):
         """Создаёт экстрактор с указанным именем и параметрами."""
+        if name in {'sift', 'orb'} and (layer is not None or input_size is not None):
+            raise ValueError('Слой и размер входа можно указать только для CNN')
         if name == 'sift':
             return SiftExtractor(n_features)
         if name == 'orb':
             return OrbExtractor(n_features)
         if name == 'resnet18':
-            return ResNetExtractor(weights_dir, device, expected_sha256)
+            return ResNetExtractor(weights_dir, device, layer=layer, input_size=input_size)
         if name == 'mobilenetv2':
-            return MobileNetExtractor(weights_dir, device, expected_sha256)
+            return MobileNetExtractor(weights_dir, device, layer=layer, input_size=input_size)
         raise ValueError(f'Неизвестный экстрактор: {name}')
 
 
@@ -70,65 +71,84 @@ class OrbExtractor(ClassicalExtractor):
 class CnnExtractorBase(FeatureExtractor):
     """Загружает свёрточную сеть и извлекает локальные дескрипторы из её карты признаков."""
 
+    default_input_size = 224
+    default_resize_size = 256
+
     @abstractmethod
     def architecture(self):
-        """Возвращает функцию создания модели, описание весов и функцию выбора слоёв."""
+        """Возвращает функцию создания сети и описание предобученных весов."""
 
-    def __init__(self, weights_dir='weights', device='cpu', expected_sha256=None):
-        """Загружает веса и подготавливает выбранную часть сети к извлечению признаков."""
+    def __init__(self, weights_dir='weights', device='cpu', *, layer=None, input_size=None):
+        """Настраивает предобработку и извлечение карты признаков выбранного слоя."""
         import torch
+        from torchvision import transforms
+        from torchvision.models.feature_extraction import create_feature_extractor
+
         self.torch = torch
-        factory, weights, truncate = self.architecture()
-        path = Path(weights_dir) / Path(weights.url).name
-        if not path.is_file():
-            raise FileNotFoundError(f'Файл весов CNN не найден: {path}. Запустите python download_weights.py '
+        self.input_size = self.default_input_size if input_size is None else input_size
+        if self.input_size <= 0:
+            raise ValueError('Размер входа CNN должен быть положительным')
+
+        resize_size = round(self.input_size * self.default_resize_size / self.default_input_size)
+        self.transform = transforms.Compose([
+            transforms.Resize(resize_size, interpolation=transforms.InterpolationMode.BILINEAR, antialias=True),
+            transforms.CenterCrop(self.input_size),
+            transforms.PILToTensor(),
+            transforms.ConvertImageDtype(torch.float32),
+            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+        ])
+
+        factory, weights = self.architecture()
+        self.weights_path = Path(weights_dir) / Path(weights.url).name
+        if not self.weights_path.is_file():
+            raise FileNotFoundError(f'Файл весов CNN не найден: {self.weights_path}. Запустите python download_weights.py '
                                     'на компьютере с интернетом и скопируйте папку weights.')
-        self.weights_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-        if expected_sha256 and self.weights_sha256 != expected_sha256:
-            raise ValueError('Веса CNN отличаются от использованных при обучении')
-        model = factory(weights=None)
-        model.load_state_dict(torch.load(path, map_location='cpu', weights_only=True), strict=True)
-        self.model = truncate(model).eval().to(device)
-        self.model.requires_grad_(False)
-        self.transform = weights.transforms()
+        self.layer = layer if layer is not None else self.default_layer
         self.device = device
-        self._logged_shape = False
+        model = factory(weights=None)
+        try:
+            model.get_submodule(self.layer)
+        except AttributeError as exc:
+            raise ValueError(f'В {type(model).__name__} нет слоя {self.layer!r}') from exc
+        model.load_state_dict(torch.load(self.weights_path, map_location='cpu', weights_only=True), strict=True)
+        self.model = create_feature_extractor(model.eval(), return_nodes={self.layer: 'features'}).eval().to(device)
+        self.model.requires_grad_(False)
+        with torch.inference_mode():
+            example = torch.zeros((1, 3, self.input_size, self.input_size), device=device)
+            features = self.model(example)['features']
+        if features.ndim != 4:
+            raise ValueError(f'Слой {self.layer!r} должен возвращать пространственную карту (N, C, H, W)')
+        self.map_shape = tuple(features.shape[1:])
+        self.dimension = self.map_shape[0]
+        logging.info('%s, слой %s, вход %d×%d: карта признаков %s',
+                     type(self).__name__, self.layer, self.input_size, self.input_size, self.map_shape)
 
     def detect_and_compute(self, image):
         """Преобразует карту признаков CNN в набор локальных дескрипторов."""
         from PIL import Image
         with self.torch.inference_mode():
             tensor = self.transform(Image.fromarray(image)).unsqueeze(0).to(self.device)
-            features = self.model(tensor)[0]
-            if tuple(features.shape) != self.map_shape:
-                raise ValueError(f'Неожиданный размер карты признаков: {tuple(features.shape)}')
-            if not self._logged_shape:
-                logging.info('%s: карта признаков %s, дескрипторы (%d, %d)', type(self).__name__,
-                             tuple(features.shape), features.shape[1]*features.shape[2], features.shape[0])
-                self._logged_shape = True
+            features = self.model(tensor)['features'][0]
             return features.permute(1, 2, 0).reshape(-1, features.shape[0]).cpu().numpy().copy()
 
 
 class ResNetExtractor(CnnExtractorBase):
     """Извлекает признаки из последнего свёрточного блока ResNet18."""
 
-    dimension = 512
-    map_shape = (512, 7, 7)
+    default_layer = 'layer4'
 
     def architecture(self):
-        """Возвращает настройки ResNet18 для извлечения признаков со слоя layer4."""
-        from torch import nn
+        """Возвращает архитектуру и веса ResNet18."""
         from torchvision.models import resnet18, ResNet18_Weights
-        return resnet18, ResNet18_Weights.IMAGENET1K_V1, lambda m: nn.Sequential(*list(m.children())[:8])
+        return resnet18, ResNet18_Weights.IMAGENET1K_V1
 
 
 class MobileNetExtractor(CnnExtractorBase):
     """Извлекает признаки из блока features[17] сети MobileNetV2."""
 
-    dimension = 320
-    map_shape = (320, 7, 7)
+    default_layer = 'features.17'
 
     def architecture(self):
-        """Возвращает настройки MobileNetV2 для извлечения признаков из блока features[17]."""
+        """Возвращает архитектуру и веса MobileNetV2."""
         from torchvision.models import mobilenet_v2, MobileNet_V2_Weights
-        return mobilenet_v2, MobileNet_V2_Weights.IMAGENET1K_V1, lambda m: m.features[:18]
+        return mobilenet_v2, MobileNet_V2_Weights.IMAGENET1K_V1

@@ -46,6 +46,8 @@ def cli_argument_parser():
             p.add_argument('--seed', type=nonnegative, default=42)
         if mode == 'train':
             p.add_argument('--extractor', choices=('sift', 'orb', 'resnet18', 'mobilenetv2'), default='sift')
+            p.add_argument('--layer', help='Путь к слою CNN, например layer3 или features.13')
+            p.add_argument('--input-size', type=positive, help='Сторона квадратного входа CNN в пикселях')
             p.add_argument('--classifier', choices=('svm', 'rf', 'lr'), default='svm')
             p.add_argument('--C', type=float, default=1.0)
             p.add_argument('--n-words', type=positive, default=128)
@@ -66,17 +68,13 @@ def cli_argument_parser():
 def make_extractor(config, args):
     """Создаёт экстрактор по настройкам обучения."""
     from extractors import FeatureExtractor
-    expected_layers = {'resnet18': 'layer4', 'mobilenetv2': 'features.17'}
-    if config['name'] in expected_layers:
-        layer_matches = config.get('layer') in (None, expected_layers[config['name']])
-        if not layer_matches or config.get('input_size', 224) != 224:
-            raise ValueError('Модель обучена с неподдерживаемым слоем или размером входа CNN')
     return FeatureExtractor.create(
         config['name'],
         n_features=config['n_features'],
         device=args.device,
         weights_dir=args.weights_dir,
-        expected_sha256=config.get('weights_sha256'),
+        layer=config.get('layer'),
+        input_size=config.get('input_size'),
     )
 
 
@@ -88,12 +86,9 @@ def run_train(args):
         raise ValueError('--max-descriptors должно быть не меньше --n-words')
     records = ArchitectureDatasetLoader(args.data).load('trainval', args.max_images_per_class, args.seed)
     config = {'name': args.extractor, 'n_features': args.n_features}
+    extractor = make_extractor(dict(config, layer=args.layer, input_size=args.input_size), args)
     if args.extractor in {'resnet18', 'mobilenetv2'}:
-        config.update(layer={'resnet18': 'layer4', 'mobilenetv2': 'features.17'}[args.extractor], input_size=224)
-    extractor = make_extractor(config, args)
-    if hasattr(extractor, 'weights_sha256'):
-        config['weights_sha256'] = extractor.weights_sha256
-        config['weights'] = 'IMAGENET1K_V1'
+        config.update(layer=extractor.layer, input_size=extractor.input_size, weights='IMAGENET1K_V1')
     model = BagOfWords(args.n_words, args.classifier, args.seed,
                        None if args.class_weight == 'none' else args.class_weight, C=args.C)
     model.extractor_config = config

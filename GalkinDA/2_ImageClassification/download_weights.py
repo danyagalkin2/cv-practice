@@ -15,5 +15,5 @@ if __name__ == '__main__':
         if target.exists():
             print(f'Already exists: {target}')
             continue
-        download_url_to_file(weights.url, str(target), hash_prefix=name.rsplit('-', 1)[1].split('.')[0])
+        download_url_to_file(weights.url, str(target))
         print(target)

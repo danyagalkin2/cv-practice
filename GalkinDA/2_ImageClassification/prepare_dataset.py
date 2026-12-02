@@ -10,7 +10,7 @@ import time
 
 from PIL import Image
 
-from dataset import ArchitectureDatasetLoader, read_image, sha256
+from dataset import ArchitectureDatasetLoader, files_by_size, find_duplicate, read_image
 
 
 MAX_SIDE = 640
@@ -51,8 +51,7 @@ def prepare(source, destination, make_zip=False):
 
     loader = ArchitectureDatasetLoader(source)
     records = {split: loader.scan(split) for split in ('trainval', 'test')}
-    hashes = {path: sha256(path) for images in records.values() for path, _ in images}
-    test_hashes = {hashes[path] for path, _ in records['test']}
+    test_files = files_by_size(path for path, _ in records['test'])
 
     destination.mkdir(parents=True)
     manifest = []
@@ -62,11 +61,11 @@ def prepare(source, destination, make_zip=False):
     for split, images in records.items():
         for path, label in images:
             relative_path = path.relative_to(source)
-            original_hash = hashes[path]
-            if split == 'trainval' and original_hash in test_hashes:
+            duplicate = find_duplicate(path, test_files) if split == 'trainval' else None
+            if duplicate is not None:
                 excluded.append({
                     'original': relative_path.as_posix(),
-                    'sha256': original_hash,
+                    'duplicate_of': duplicate.relative_to(source).as_posix(),
                     'reason': 'Точная копия изображения из test',
                 })
                 continue
@@ -78,8 +77,6 @@ def prepare(source, destination, make_zip=False):
                 'original': relative_path.as_posix(),
                 'prepared': prepared_path.as_posix(),
                 'class': label,
-                'original_sha256': original_hash,
-                'prepared_sha256': sha256(target),
                 'original_size': original_size,
                 'prepared_size': prepared_size,
             })
@@ -95,7 +92,7 @@ def prepare(source, destination, make_zip=False):
     copy_dataset_documents(source, destination)
 
     report = {
-        'format_version': 1,
+        'format_version': 2,
         'max_side': MAX_SIDE,
         'quality': JPEG_QUALITY,
         'reason_resize': 'Уменьшить размер файлов и ускорить чтение с сохранением пропорций.',

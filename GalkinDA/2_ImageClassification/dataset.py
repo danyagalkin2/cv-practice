@@ -1,8 +1,8 @@
 """Читает фотографии и собирает пути к ним вместе с метками классов."""
 from abc import ABC, abstractmethod
-from collections import Counter
+from collections import Counter, defaultdict
+from filecmp import cmp
 from pathlib import Path
-import hashlib
 import logging
 import numpy as np
 from PIL import Image, ImageOps
@@ -21,13 +21,35 @@ def read_image(path):
         return np.asarray(image.convert('RGB')).copy()
 
 
-def sha256(path):
-    """Вычисляет SHA-256 содержимого файла для поиска точных дубликатов."""
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
+def files_by_size(paths):
+    """Группирует пути по размеру для поиска точных копий."""
+    groups = defaultdict(list)
+    for path in paths:
+        groups[path.stat().st_size].append(path)
+    return groups
+
+
+def find_duplicate(path, candidates):
+    """Возвращает первую побайтовую копию файла среди кандидатов того же размера."""
+    for candidate in candidates.get(path.stat().st_size, ()):
+        if cmp(path, candidate, shallow=False):
+            return candidate
+    return None
+
+
+def duplicate_groups(paths):
+    """Назначает одинаковым файлам общий номер группы."""
+    candidates = defaultdict(list)
+    representatives = {}
+    groups = []
+    for index, path in enumerate(paths):
+        duplicate = find_duplicate(path, candidates)
+        if duplicate is None:
+            candidates[path.stat().st_size].append(path)
+            representatives[path] = index
+            duplicate = path
+        groups.append(representatives[duplicate])
+    return groups
 
 
 class DataLoader(ABC):
@@ -63,8 +85,8 @@ class ArchitectureDatasetLoader(DataLoader):
             raise ValueError('Максимальное число изображений на класс не может быть отрицательным')
         records = self.scan(split)
         if split == 'trainval':
-            test_hashes = {sha256(p) for p, _ in self.scan('test')}
-            filtered = [(p, c) for p, c in records if sha256(p) not in test_hashes]
+            test_files = files_by_size(p for p, _ in self.scan('test'))
+            filtered = [(p, c) for p, c in records if find_duplicate(p, test_files) is None]
             logging.info('Исключено точных дубликатов из обучения: %d', len(records)-len(filtered))
             if {c for _, c in records} != {c for _, c in filtered}:
                 raise ValueError('После удаления дубликатов один из классов остался без обучающих изображений')
