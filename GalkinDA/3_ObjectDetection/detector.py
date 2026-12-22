@@ -1,4 +1,4 @@
-"""Детектирование автомобилей моделями YOLOX через OpenCV DNN."""
+"""Детектирование автомобилей через OpenCV DNN."""
 from abc import ABC, abstractmethod
 from pathlib import Path
 
@@ -25,10 +25,10 @@ class Image:
 
 
 class ModelWrapper(ABC):
-    """Загружает ONNX и выполняет прямой проход."""
+    """Объединяет предобработку, прямой проход и постобработку."""
 
-    def __init__(self, weights):
-        self.net = cv2.dnn.readNetFromONNX(str(weights))
+    def __init__(self, net):
+        self.net = net
 
     @abstractmethod
     def set_input(self, frame):
@@ -45,10 +45,10 @@ class ModelWrapper(ABC):
 
 
 class YoloX(ModelWrapper):
-    """Декодирует выходы YOLOX-Nano, Tiny и S."""
+    """Декодирует выходы YOLOX-Tiny."""
 
     def __init__(self, weights, size, classes, threshold):
-        super().__init__(weights)
+        super().__init__(cv2.dnn.readNetFromONNX(str(weights)))
         self.size = size
         self.car = classes.index("car")
         self.threshold = threshold
@@ -89,15 +89,43 @@ class YoloX(ModelWrapper):
         return detections
 
 
-def draw_rectangles(frame, detections):
+class TensorFlowDetector(ModelWrapper):
+    """Обрабатывает выход DetectionOutput у SSD и Faster R-CNN."""
+
+    def __init__(self, weights, config, size, car_id, threshold):
+        super().__init__(cv2.dnn.readNetFromTensorflow(str(weights), str(config)))
+        self.size = size
+        self.car_id = car_id
+        self.threshold = threshold
+
+    def set_input(self, frame):
+        """Преобразует BGR в RGB и масштабирует кадр до входного размера модели."""
+        self.height, self.width = frame.shape[:2]
+        self.net.setInput(cv2.dnn.blobFromImage(frame, size=self.size, swapRB=True))
+
+    def process_output(self, output):
+        """Отбирает рамки car и переводит их в пиксели исходного кадра."""
+        rows = output.reshape(-1, 7)
+        keep = (rows[:, 0] == 0) & (rows[:, 1] == self.car_id) & (rows[:, 2] >= self.threshold)
+        rows = rows[keep]
+        bounds = [self.width, self.height, self.width, self.height]
+        boxes = np.clip(rows[:, 3:7], 0, 1) * bounds
+        return [
+            ((x1, y1, x2, y2), float(score))
+            for (x1, y1, x2, y2), score in zip(boxes, rows[:, 2])
+            if x1 < x2 and y1 < y2
+        ]
+
+
+def draw_rectangles(frame, detections, color=(30, 200, 30)):
     """Рисует рамки и подписи CAR с достоверностью на цветном фоне."""
     result = frame.copy()
     for box, score in detections:
         x, y, right, bottom = map(int, box)
-        cv2.rectangle(result, (x, y), (right, bottom), (30, 200, 30), 2)
+        cv2.rectangle(result, (x, y), (right, bottom), color, 2)
         label = f"CAR {score:.2f}"
         (width, height), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
         top = max(0, y - height - baseline - 2)
-        cv2.rectangle(result, (x, top), (x + width + 2, top + height + baseline + 2), (30, 200, 30), -1)
+        cv2.rectangle(result, (x, top), (x + width + 2, top + height + baseline + 2), color, -1)
         cv2.putText(result, label, (x + 1, top + height + 1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
     return result

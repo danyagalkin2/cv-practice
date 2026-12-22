@@ -98,7 +98,7 @@ class FrameWriter:
 
 
 class DirectoryFrameWriter(FrameWriter):
-    """Сохраняет изображения с исходными именами."""
+    """Сохраняет каждое изображение под переданным именем."""
 
     def __init__(self, path):
         self.path = path
